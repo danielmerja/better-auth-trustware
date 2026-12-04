@@ -30,6 +30,8 @@ pnpm add better-auth-trustware
 
 Requires `better-auth` `^1.7.12`. You need a Trustware API key and a wallet address you control.
 
+With npm, adding this next to an older `better-auth` can install two copies of `@better-auth/core`, which makes `error instanceof APIError` fail for errors thrown by the plugin. Install `better-auth` first and this package second (or upgrade `better-auth` to the latest release), then check with `npm ls @better-auth/core`. After upgrading `better-auth` later, `npm dedupe` realigns them.
+
 ## Quick start
 
 **Server** (`auth.ts`):
