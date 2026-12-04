@@ -1,6 +1,10 @@
 # Changelog
 
-## Unreleased
+## 0.2.0
+
+**Behaviour change:** `verifyPayment` returning `true` now waits for Trustware to verify the landed amount. Return `{ creditedUnits }` to vouch for an amount yourself.
+
+Webhook support has been tested against Trustware's published signature test vector, not yet against live deliveries.
 
 - Webhooks: `POST /trustware/webhook` with Standard Webhooks signature verification, `webhook` and `onWebhookEvent` options, `verifyTrustwareWebhook`, and `signTrustwareWebhook` for tests. No schema change.
 - Credits payments Trustware committed on its own that the payer never reported (via webhook).
