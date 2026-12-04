@@ -1,6 +1,6 @@
 {
   "name": "better-auth-trustware",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Better Auth plugin for crypto payments, subscriptions, invoices and access control, settled through Trustware.",
   "type": "module",
   "license": "MIT",
@@ -76,7 +76,7 @@
   "peerDependencies": {
     "@better-auth/core": "^1.7.12",
     "better-auth": "^1.7.12",
-    "better-call": "1.4.4"
+    "better-call": "^1.4.4"
   },
   "devDependencies": {
     "@better-auth/core": "1.7.12",

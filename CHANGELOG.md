@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.1
+
+- Fixed: `npm install` failed with `ERESOLVE` alongside current Better Auth releases, because `better-call` was pinned to exactly `1.4.4`. The peer range is now `^1.4.4`. Versions 0.1.0 and 0.2.0 are affected.
+
 ## 0.2.0
 
 **Behaviour change:** `verifyPayment` returning `true` now waits for Trustware to verify the landed amount. Return `{ creditedUnits }` to vouch for an amount yourself.

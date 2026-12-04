@@ -4,6 +4,9 @@ on:
   push:
     branches: [main]
   pull_request:
+  # New Better Auth releases can break installs without any change here.
+  schedule:
+    - cron: "17 6 * * 1"
 
 jobs:
   test:
@@ -23,3 +26,24 @@ jobs:
       - run: pnpm test
       - run: pnpm build
       - run: pnpm lint:package
+
+  # The lockfile pins one Better Auth version. This catches what users on the
+  # newest release would hit, including install conflicts.
+  latest-better-auth:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Upgrade to the newest Better Auth
+        run: |
+          pnpm add -D better-auth@latest @better-auth/core@latest
+          pnpm add -D "better-call@$(node -p 'require("./node_modules/@better-auth/core/package.json").peerDependencies["better-call"]')"
+      - run: pnpm typecheck
+      - run: pnpm test
+      - run: pnpm build
+      - run: bash scripts/install-check.sh
