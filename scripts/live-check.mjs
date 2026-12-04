@@ -74,7 +74,7 @@ try {
 }
 
 console.log(
-  "\nNot checked here, because it needs a real route: the status payload (`to_amount_wei`, `landed_amount_verified`, echoed `metadata`).\n" +
+  "\nNot checked here, because it needs a real route: the status payload (`to_amount_wei`, `landed_amount_verified`).\n" +
     "Make one small real payment and compare the `raw` field of a status response with src/trustware/api.ts normalizeStatus().\n",
 );
 process.exit(failures ? 1 : 0);

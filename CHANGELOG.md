@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+- Webhooks: `POST /trustware/webhook` with Standard Webhooks signature verification, `webhook` and `onWebhookEvent` options, `verifyTrustwareWebhook`, and `signTrustwareWebhook` for tests. No schema change.
+- Credits payments Trustware committed on its own that the payer never reported (via webhook).
+- Fixed: concurrent status checks could report a failed payment twice or overwrite a settled one.
+- Fixed: a payment that paid an invoice could be reported to `onOverpayment` in full.
+- Fixed: `verifyPayment` returning `true` no longer credits an amount Trustware hasn't verified; return `{ creditedUnits }` to vouch for one.
+- Fixed: `providers_failed` is reported as temporary, and a refused receipt returns `PAYMENT_RECEIPT_REJECTED` instead of suggesting another payment.
+- `invoice/pay` returns the route's `expiresAt`.
+- Polling no longer follows Trustware's `next_poll_at`.
+- Handles the `expired` status, records refunded failures as `refunded`, and treats retryable receipt refusals as temporary.
+
 ## 0.1.0
 
 Initial release.

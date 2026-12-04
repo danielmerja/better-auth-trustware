@@ -9,6 +9,28 @@ import type {
   TrustwareStatus,
   TrustwareToken,
 } from "./trustware/types";
+import { decodeWebhookSecret } from "./trustware/webhook";
+
+/** Build the headers Trustware would send for `body`, to test your webhook setup. */
+export async function signTrustwareWebhook(args: {
+  body: string;
+  secret: string;
+  id?: string;
+  now?: Date;
+}): Promise<Record<string, string>> {
+  const id = args.id ?? crypto.randomUUID();
+  const timestamp = String(Math.floor((args.now ?? new Date()).getTime() / 1000));
+  const key = await crypto.subtle.importKey("raw", decodeWebhookSecret(args.secret), { name: "HMAC", hash: "SHA-256" }, false, [
+    "sign",
+  ]);
+  const mac = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(`${id}.${timestamp}.${args.body}`));
+  return {
+    "content-type": "application/json",
+    "webhook-id": id,
+    "webhook-timestamp": timestamp,
+    "webhook-signature": `v1,${btoa(String.fromCharCode(...new Uint8Array(mac)))}`,
+  };
+}
 
 export const NATIVE_EVM_TOKEN = "0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE";
 
@@ -124,6 +146,7 @@ export function createMockTrustware(
       const native = from.address.toLowerCase() === NATIVE_EVM_TOKEN.toLowerCase();
       return {
         intentId: id,
+        expiresAt: new Date(Date.now() + 30 * 60_000).toISOString(),
         route: {
           estimate,
           provider: "mock",

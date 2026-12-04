@@ -17,7 +17,8 @@ export interface ReconcileReport {
 }
 
 /**
- * Trustware has no webhooks, so this is the heartbeat of the plugin. It
+ * The heartbeat of the plugin. Webhooks speed up settlement but can't renew or
+ * lapse subscriptions, so this still has to run. It
  *  1. polls in-flight payments and credits settled ones,
  *  2. repairs invoices whose payment landed but whose effects didn't apply,
  *  3. expires stale invoices,

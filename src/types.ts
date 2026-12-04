@@ -1,5 +1,6 @@
 import type { GenericEndpointContext, InferOptionSchema, Session, User } from "better-auth";
 import type { TrustwareApi, TrustwareStatus } from "./trustware/types";
+import type { TrustwareWebhookEvent } from "./trustware/webhook";
 import type { TRUSTWARE_SCHEMA } from "./schema";
 
 export type Awaitable<T> = T | Promise<T>;
@@ -237,6 +238,8 @@ export interface TrustwareOptions {
   /**
    * Extra check before money is credited, run once Trustware reports `success`.
    * Return false to reject, or `{ creditedUnits }` to credit a different amount.
+   * `true` still waits for Trustware to verify the landed amount; only
+   * `{ creditedUnits }` vouches for the amount yourself.
    * Use it to confirm the transfer on-chain yourself, which is the strongest defense.
    */
   verifyPayment?: (args: VerifyPaymentArgs, ctx: GenericEndpointContext) => Awaitable<boolean | { creditedUnits: bigint }>;
@@ -249,6 +252,29 @@ export interface TrustwareOptions {
   onOverpayment?: (data: { invoice: TrustwareInvoice; payment: TrustwarePayment; excessUnits: bigint }, ctx: GenericEndpointContext) => Awaitable<void>;
   /** Enable organization-scoped billing. Requires `subscription.authorizeReference`. */
   organization?: { enabled: boolean };
+  /**
+   * Accept Trustware webhooks at `POST {baseURL}/trustware/webhook`. Register that
+   * URL in the Client Dashboard and paste its signing secret here.
+   */
+  webhook?: {
+    /** `whsec_…`. Pass two while rotating. */
+    secret?: string | string[];
+    /** Allowed clock difference for `webhook-timestamp`. Default 300. */
+    toleranceSeconds?: number;
+    /** Answer 503 if handling takes longer than this. Trustware allows 15 s. Default 10 000. */
+    timeoutMs?: number;
+  };
+  /**
+   * Every verified delivery, including test events and intents this plugin didn't
+   * create. Delivery is at least once and unordered: dedupe on `webhookId`. Keep it fast.
+   *
+   * `event` is the webhook body as sent, not confirmed against `/status`: never
+   * fulfil on it. Use `onInvoicePaid`, or check `payment.credited`.
+   */
+  onWebhookEvent?: (
+    data: { webhookId: string; event: TrustwareWebhookEvent; payment?: TrustwarePayment },
+    ctx: GenericEndpointContext,
+  ) => Awaitable<void>;
   /** Lets a scheduler call `POST /trustware/reconcile` with `Authorization: Bearer <secret>`. */
   reconcile?: { secret?: string };
   schema?: InferOptionSchema<typeof TRUSTWARE_SCHEMA>;

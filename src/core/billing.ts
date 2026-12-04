@@ -1,5 +1,6 @@
 import { createTrustwareApi } from "../trustware/api";
 import type { TrustwareApi, TrustwareToken } from "../trustware/types";
+import { assertTolerance, decodeWebhookSecret } from "../trustware/webhook";
 import type {
   BillingInterval,
   TrustwareOptions,
@@ -36,6 +37,10 @@ export interface Billing {
 
 export function createBilling(options: TrustwareOptions): Billing {
   validateSettlement(options);
+  // Fail at startup rather than on the first delivery. An unset env var leaves webhooks off.
+  const secrets = options.webhook?.secret;
+  if (secrets) for (const secret of Array.isArray(secrets) ? secrets : [secrets]) decodeWebhookSecret(secret);
+  if (options.webhook?.toleranceSeconds !== undefined) assertTolerance(options.webhook.toleranceSeconds);
   const api =
     options.trustware ??
     (options.apiKey

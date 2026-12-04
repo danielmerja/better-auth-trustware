@@ -8,13 +8,13 @@ Your customers pay from any wallet, on any chain, in any token Trustware can rou
 
 ## How this differs from the Stripe plugin
 
-Stripe, Polar and Creem own customers, subscriptions, invoices and a hosted checkout, and their Better Auth plugins mostly mirror that state into your database. **Trustware is different: it is a non-custodial cross-chain routing layer.** It has no subscriptions, no customers, no hosted checkout and (as of its current docs) no webhooks. So this plugin is the billing engine, and Trustware is the way each invoice gets paid:
+Stripe, Polar and Creem own customers, subscriptions, invoices and a hosted checkout, and their Better Auth plugins mostly mirror that state into your database. **Trustware is different: it is a non-custodial cross-chain routing layer.** It has no subscriptions, no customers, and no hosted checkout. Its [webhooks](https://docs.trustware.io/webhooks/overview) report route progress, not billing events. So this plugin is the billing engine, and Trustware is the way each invoice gets paid:
 
 | Concern | Stripe plugin | This plugin |
 | --- | --- | --- |
 | Plans, subscriptions, status | Stripe is the source of truth, mirrored via webhooks | Your database is the source of truth |
 | Taking payment | Stripe Checkout (hosted page) | An invoice, paid by a Trustware route the customer signs in their wallet |
-| Knowing a payment landed | Webhooks | Server-side polling of Trustware's status endpoint |
+| Knowing a payment landed | Webhooks | A Trustware webhook or a poll, both settled from the status endpoint |
 | Renewals | Stripe charges the card on file | The plugin issues a renewal invoice ahead of each period; the customer pays it |
 | Failed renewals | Stripe retries the card | `past_due` with a grace period, then the subscription ends |
 | Refunds | Stripe API | You send them yourself (non-custodial) |
@@ -89,7 +89,7 @@ npx auth@latest generate       # Drizzle / Prisma
 
 This adds `trustwareSubscription`, `trustwareInvoice` and `trustwarePayment` (and no `trustwareSubscription` if subscriptions are off).
 
-**Run the heartbeat.** Because Trustware has no webhooks, something has to poll it and issue renewals. Pick one:
+**Run the heartbeat.** [Webhooks](#webhooks) settle payments quickly, but something still has to issue renewals, end lapsed subscriptions and re-check in-flight payments. Pick one:
 
 - Do nothing. State refreshes lazily whenever a customer opens their billing page or checks access. Fine for a start.
 - Hit the HTTP hook from a scheduler every few minutes (below). Recommended for production.
@@ -120,9 +120,11 @@ const pay = await authClient.trustware.invoice.pay({
   fromToken: tokenAddress, // use 0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE for the native coin
   fromAddress: account.address,
 });
-const { paymentId, transaction, approvals } = pay.data!;
+const { paymentId, transaction, approvals, expiresAt } = pay.data!;
+// Sign before expiresAt (some routes last about a minute); otherwise call invoice.pay again.
 
 for (const a of approvals) {
+  if (!a.tokenAddress || !a.spender) continue; // Trustware says to skip incomplete entries
   const approveHash = await walletClient.writeContract({
     address: a.tokenAddress as `0x${string}`,
     abi: erc20Abi,
@@ -192,6 +194,33 @@ trustware({
   },
 });
 ```
+
+## Webhooks
+
+Optional, and recommended: payments settle as soon as Trustware reports a change instead of at the next poll.
+
+```ts
+trustware({
+  // ...
+  webhook: { secret: process.env.TRUSTWARE_WEBHOOK_SECRET }, // whsec_...
+});
+```
+
+In the [Client Dashboard](https://dashboard.trustware.io), open your project, register `https://your.app/api/auth/trustware/webhook` in the Webhooks panel, copy the secret (shown once) and send a test event. The URL must be public HTTPS on port 443, so use a tunnel for local development.
+
+What the endpoint does with a delivery:
+
+1. Verifies the [Standard Webhooks](https://docs.trustware.io/webhooks/verify-signatures) signature over the raw body and rejects timestamps more than 5 minutes off. Anything that fails gets `400`.
+2. For an intent it created, re-reads `/status` and settles from that response, not from the webhook body. Duplicate and out-of-order deliveries are therefore harmless, and a leaked secret can't credit money.
+3. Calls `onWebhookEvent` and answers `204`. If `/status` can't be read it answers `503` so Trustware retries.
+
+The heartbeat only polls payments whose hash you reported with `payment.receipt`. A payment the payer broadcast but never reported is credited only if Trustware commits it itself (which it does for some routes only) and the webhook is delivered, so always send the receipt.
+
+`event` in `onWebhookEvent` is the body as sent, not confirmed against `/status`: never fulfil on it. Fulfil in `onInvoicePaid`. Keep the callback fast, since Trustware allows 15 seconds and the endpoint answers `503` after 10. A delivery that fails the signature check is cheap to reject; if your app sits behind a proxy, configure Better Auth's trusted IP headers, or set `rateLimit.customRules["/trustware/webhook"]` to exempt or raise the limit.
+
+Test events (`test: true`) are verified and passed to `onWebhookEvent`, and never touch billing state. `onWebhookEvent` is at least once and unordered: dedupe on `webhookId`. Throwing inside it is logged and does not cause a retry.
+
+Keep the heartbeat running. Webhooks can't renew subscriptions, and no further event is documented for the moment Trustware verifies a landed amount, so those payments are credited by the next poll. Pass `secret: [oldSecret, newSecret]` while rotating. `verifyTrustwareWebhook` is exported if you need it elsewhere, and `signTrustwareWebhook` in `better-auth-trustware/testing` produces test deliveries.
 
 ## Access control
 
@@ -296,6 +325,7 @@ Every endpoint is under `/api/auth/trustware/...`. Server calls are `auth.api.<n
 | `invoice.pay()` | `trustwarePayInvoice` | `POST /invoice/pay` |
 | `invoice.status()` | `trustwareInvoiceStatus` | `GET /invoice/status` |
 | `payment.receipt()` | `trustwareSubmitReceipt` | `POST /payment/receipt` |
+| (none) | `trustwareWebhook` | `POST /webhook`, signed by Trustware |
 | (none) | `trustwareReconcile` | server only |
 | (none) | `trustwareReconcileHttp` | `GET`/`POST /reconcile`, bearer secret |
 
@@ -318,6 +348,10 @@ Every endpoint is under `/api/auth/trustware/...`. Server calls are `auth.api.<n
 | `verifyPayment` | | Extra check before crediting (see Security) |
 | `checkoutUrl` | | `(invoice) => url` surfaced on checkout responses |
 | `reconcile.secret` | | Enables the HTTP reconcile hook |
+| `webhook.secret` | | Enables `POST /trustware/webhook` |
+| `webhook.toleranceSeconds` | `300` | Allowed `webhook-timestamp` drift |
+| `webhook.timeoutMs` | `10000` | Answer `503` if handling takes longer |
+| `onWebhookEvent` | | Called for every verified delivery |
 | `schema` | | Rename tables and fields |
 | `advanced.lazyReconcile` | `true` | Refresh state when an account reads its billing |
 
@@ -326,7 +360,7 @@ Plan prices are **integer US cents**. `name` is stored lowercase. Intervals are 
 ## Security model
 
 - **The client never decides money.** It cannot set an amount, a destination chain/token/wallet, or a status. The server builds every route with your `settlement` address, and refuses a route whose guaranteed minimum (`toAmountMin`) does not cover what is owed.
-- **A payment is only credited when Trustware reports `success`** *and* the reported destination chain, address and invoice metadata match what the server requested. A mismatch fails the payment instead of crediting it.
+- **A payment is only credited when Trustware reports `success`** *and* the reported destination chain and address match what the server requested (and the invoice metadata, if Trustware ever returns it). A mismatch fails the payment instead of crediting it.
 - **Credit happens once.** Crediting and fulfilment use compare-and-set updates, so concurrent polls, retries and reconcile runs cannot double-grant.
 - **One transaction pays one payment.** A transaction hash cannot be attached to a second payment.
 - **Other people's invoices look like they don't exist** (404), and every endpoint that takes a `referenceId` goes through `authorizeReference`.
@@ -346,7 +380,7 @@ trustware({
 });
 ```
 
-Trustware may report `success` before it has verified the landed amount (`landed_amount_verified: false`). Without `verifyPayment`, the plugin waits and keeps polling rather than crediting. With it, your hook decides.
+Trustware may report `success` before it has verified the landed amount (`landed_amount_verified: false`). Without `verifyPayment`, the plugin waits and keeps polling rather than crediting. With it, returning `false` rejects and `{ creditedUnits }` credits your own figure; returning `true` still waits for Trustware to verify the amount.
 
 ## Testing without an API key
 
@@ -366,13 +400,9 @@ mock.failNext("status");                     // simulate an outage on the next c
 
 ## Verification status
 
-The plugin is covered by an automated suite (types, unit tests, and end-to-end flows against a real SQLite database through Better Auth's own test harness). **It has not been run against the live Trustware API.** It was written from [Trustware's public docs](https://docs.trustware.io), and a few shapes are inferred rather than documented:
+The plugin is covered by an automated suite (types, unit tests, and end-to-end flows against a real SQLite database through Better Auth's own test harness). **It has not been run against the live Trustware API, and the webhook endpoint has not received a live delivery** (its signature check passes Trustware's published test vector). It was written from [Trustware's public docs](https://docs.trustware.io), and the tokens endpoint's pagination envelope is inferred rather than documented:
 
-- the pagination envelope of `GET /routes/tokens`,
-- the meaning of `to_amount_wei` and `landed_amount_verified` in status responses,
-- whether `metadata` is echoed in status responses under that key.
-
-The code is defensive about each (see Security). Before you take real payments, run the live check and read its output:
+The code is defensive about it, and follows the documented meaning of `to_amount_wei` and `landed_amount_verified` without having exercised them live. Before you take real payments, run the live check and read its output:
 
 ```bash
 pnpm build
@@ -386,6 +416,8 @@ Then make one small real payment end to end.
 ## Limitations
 
 - **No automatic recurring charges.** Crypto can't be pulled. Renewal is an invoice the customer pays. (Trustware's smart accounts are listed as "coming soon"; permissioned recurring payments could build on that later.)
+- **Sped-up or replaced transactions can't be reported again.** A payment accepts one hash; Trustware's replacement commit isn't wired up.
+- **`onOverpayment` can miss a rare double payment.** If two separate payments for one invoice are credited at nearly the same instant, it may not fire. It never reports a surplus twice, and the invoice's `amountPaidUnits` always shows what arrived.
 - **No deposit-address flow yet.** Payers sign a route from a connected wallet. Pay-from-an-exchange needs Trustware's deposit-address route, whose API isn't documented enough to build against.
 - **Refunds, taxes, coupons, seat-based pricing and usage metering are not implemented.**
 - **Stablecoin settlement only.** Invoices are USD; the destination token is assumed to be worth $1.

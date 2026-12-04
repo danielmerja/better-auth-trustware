@@ -183,7 +183,7 @@ function sleep(ms: number) {
   return new Promise<void>((resolve) => setTimeout(resolve, ms));
 }
 
-const KNOWN_STATUSES = new Set<TrustwareIntentStatus>(["pending", "submitted", "bridging", "success", "failed"]);
+const KNOWN_STATUSES = new Set<TrustwareIntentStatus>(["pending", "submitted", "bridging", "success", "failed", "expired"]);
 
 /**
  * Trustware's status payload uses snake_case. We read both spellings so a
@@ -206,6 +206,7 @@ export function normalizeStatus(intentId: string, raw: unknown): TrustwareStatus
   const nextPollAt = nextPoll ? new Date(nextPoll) : undefined;
   const verified = pick("landed_amount_verified", "landedAmountVerified");
   const metadata = pick("metadata");
+  const refunded = pick("refunded");
 
   return {
     intentId: str(pick("intent_id", "intentId")) ?? intentId,
@@ -218,6 +219,7 @@ export function normalizeStatus(intentId: string, raw: unknown): TrustwareStatus
     toChainId: str(pick("to_chain_id", "toChainId")),
     toAmount: parseBaseUnits(pick("to_amount_wei", "toAmountWei", "to_amount", "toAmount")),
     landedAmountVerified: typeof verified === "boolean" ? verified : undefined,
+    refunded: typeof refunded === "boolean" ? refunded : undefined,
     provider: str(pick("routing_provider", "routingProvider", "provider")),
     nextPollAt: nextPollAt && !Number.isNaN(nextPollAt.getTime()) ? nextPollAt : undefined,
     metadata: metadata && typeof metadata === "object" ? (metadata as Record<string, unknown>) : undefined,

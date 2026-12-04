@@ -6,7 +6,7 @@ This is the reasoning behind the plugin, for contributors. Usage lives in the RE
 
 Better Auth's payment plugins (Stripe, Polar, Creem, Chargebee, Autumn, Dodo) sit on top of a provider that already owns customers, subscriptions, invoices, checkout and webhooks. They sync that state into the app's database.
 
-Trustware owns none of that. From its docs it is a non-custodial cross-chain routing layer: ask for a quote, get a route, the payer signs it from their own wallet, submit the transaction hash, poll status. There are no subscriptions, customers, hosted checkout or webhooks. So this plugin is the billing engine, and Trustware is only the payment rail.
+Trustware owns none of that. From its docs it is a non-custodial cross-chain routing layer: ask for a quote, get a route, the payer signs it from their own wallet, submit the transaction hash, poll status. There are no subscriptions, customers or hosted checkout, and its webhooks report route progress only. So this plugin is the billing engine, and Trustware is only the payment rail.
 
 ## Core decisions
 
@@ -16,7 +16,9 @@ Trustware owns none of that. From its docs it is a non-custodial cross-chain rou
 
 **Sizing the source amount.** Trustware quotes from a *source* amount, but we owe a fixed *destination* amount. We start from the source token's `usdPrice` (from `GET /routes/tokens`) plus a buffer, then correct by the quote's `toAmountMin` until it covers the remainder without overshooting by more than ~1%. The route is only accepted if its guaranteed minimum covers what is owed.
 
-**No webhooks, so we poll, and everything is idempotent.** `reconcile` polls in-flight payments, repairs half-applied state, expires invoices, issues renewal invoices and moves lapsed subscriptions along. It runs on a schedule, on demand, and lazily when an account reads its billing. Each step is safe to repeat.
+**A webhook is a prompt, not evidence.** `POST /trustware/webhook` verifies the signature, then re-reads `/status` and settles through the same path as a poll. That makes duplicates and reordering harmless without storing delivery ids or sequences, and means the signing secret alone can't credit money. Because deliveries arrive in parallel, payment status writes are compare-and-set.
+
+**Polling stays, and everything is idempotent.** `reconcile` polls in-flight payments, repairs half-applied state, expires invoices, issues renewal invoices and moves lapsed subscriptions along. It runs on a schedule, on demand, and lazily when an account reads its billing. Each step is safe to repeat.
 
 **Renewals are invoices.** Crypto is push payment. `renewalLeadDays` before a period ends we issue a renewal invoice; if it's unpaid at the period end the subscription is `past_due` for `gracePeriodDays`, then ends. Paying early extends from the current end (no lost days); paying late starts a fresh period from the payment date.
 
@@ -44,7 +46,7 @@ Trustware owns none of that. From its docs it is a non-custodial cross-chain rou
 
 ## Unverified against the live API
 
-Written from public docs, not exercised live. Inferred: the tokens pagination envelope; the semantics of `to_amount_wei` and `landed_amount_verified`; that `metadata` is echoed in status under that key. `scripts/live-check.mjs` is a read-only probe for the first two; the third needs one real payment.
+Written from public docs, not exercised live. Inferred: the tokens pagination envelope. `to_amount_wei` and `landed_amount_verified` follow the documented meaning but have not been seen on a real payment. `scripts/live-check.mjs` is a read-only probe for tokens and quotes. The webhook endpoint is tested against Trustware's published signature test vector but has not received a live delivery.
 
 ## Layout
 
