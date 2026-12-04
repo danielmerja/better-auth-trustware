@@ -8,6 +8,10 @@ on:
   schedule:
     - cron: "17 6 * * 1"
 
+# Jobs only read the code. The latest-version job runs freshly published packages.
+permissions:
+  contents: read
+
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -16,6 +20,8 @@ jobs:
         node: [22, 24]
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4
         with:
@@ -33,6 +39,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4
         with:
@@ -41,8 +49,8 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - name: Upgrade to the newest Better Auth
         run: |
-          pnpm add -D better-auth@latest @better-auth/core@latest
-          pnpm add -D "better-call@$(node -p 'require("./node_modules/@better-auth/core/package.json").peerDependencies["better-call"]')"
+          pnpm add -D --ignore-scripts better-auth@latest @better-auth/core@latest
+          pnpm add -D --ignore-scripts "better-call@$(node -p 'require("./node_modules/@better-auth/core/package.json").peerDependencies["better-call"]')"
       - run: pnpm typecheck
       - run: pnpm test
       - run: pnpm build
