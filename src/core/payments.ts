@@ -13,8 +13,10 @@ const MAX_QUOTE_ATTEMPTS = 4;
 const SIZING_MARGIN_BPS = 30n;
 /** Never accept a sized quote that overshoots what's owed by more than this (when a tighter fit is reachable). */
 const MAX_OVERSHOOT_BPS = 100n;
-/** How soon to poll again when Trustware doesn't suggest a time. */
+/** How soon to poll an in-flight payment again. */
 const DEFAULT_POLL_INTERVAL_MS = 10_000;
+/** Receipt refusals Trustware documents as "retry shortly". */
+const RETRYABLE_CODES = new Set(["tx_not_visible", "replacement_not_visible", "signature_still_valid", "idempotency_key_in_flight"]);
 const TX_HASH = /^(0x)?[0-9A-Za-z]{32,128}$/;
 
 /** Translate a Trustware failure into an API error that is safe to show to a customer. */
@@ -25,11 +27,11 @@ export function mapTrustwareError(ctx: Ctx, error: unknown): never {
       `[better-auth-trustware] Trustware ${error.status}${error.code ? ` ${error.code}` : ""} (request ${error.details.requestId ?? "n/a"}): ${error.message}`,
     );
     const declines = new Set((error.details.providers ?? []).map((p) => p.code).filter(Boolean));
-    if (declines.has("amount_too_low") || declines.has("insufficient_liquidity")) {
+    if (error.code !== "providers_failed" && (declines.has("amount_too_low") || declines.has("insufficient_liquidity"))) {
       throw APIError.from("BAD_REQUEST", E.AMOUNT_TOO_LOW_FOR_ROUTE);
     }
     if (error.code === "no_route_available") throw APIError.from("BAD_REQUEST", E.NO_ROUTE_AVAILABLE);
-    if (error.transient) throw APIError.from("SERVICE_UNAVAILABLE", E.PAYMENT_PROVIDER_UNAVAILABLE);
+    if (error.transient || RETRYABLE_CODES.has(error.code ?? "")) throw APIError.from("SERVICE_UNAVAILABLE", E.PAYMENT_PROVIDER_UNAVAILABLE);
     // Screening failures and other 4xx are deliberately opaque to the customer.
     throw APIError.from("BAD_REQUEST", E.PAYMENT_QUOTE_FAILED);
   }
@@ -39,6 +41,7 @@ export function mapTrustwareError(ctx: Ctx, error: unknown): never {
 export interface PreparedPayment {
   payment: TrustwarePayment;
   route: TrustwareRouteResult["route"];
+  expiresAt?: string;
 }
 
 /**
@@ -130,7 +133,7 @@ export async function preparePayment(
       nextPollAt: null,
       lastPolledAt: null,
     });
-    return { payment, route: routed.route };
+    return { payment, route: routed.route, expiresAt: routed.expiresAt };
   } catch (error) {
     return mapTrustwareError(ctx, error);
   }
@@ -193,14 +196,34 @@ export async function submitReceipt(
   try {
     await billing.api.receipt(payment.intentId, txHash);
   } catch (error) {
-    mapTrustwareError(ctx, error);
+    mapReceiptError(ctx, error);
   }
-  const updated = await payments.update(ctx, payment.id, {
+  // A webhook may have settled this payment while Trustware was handling the receipt.
+  await payments.move(ctx, payment.id, ["created", "abandoned"], {
     status: "submitted",
     sourceTxHash: txHash,
     nextPollAt: null,
   });
-  return updated ?? { ...payment, status: "submitted", sourceTxHash: txHash };
+  const latest = (await payments.get(ctx, payment.id)) ?? payment;
+  // Never rewrite a credited payment: `surplusOf` reads its `updatedAt`.
+  if (latest.sourceTxHash || latest.credited) return latest;
+  return (await payments.update(ctx, payment.id, { sourceTxHash: txHash })) ?? latest;
+}
+
+/** The transaction is already broadcast here, so a final refusal must not invite paying again. */
+function mapReceiptError(ctx: Ctx, error: unknown): never {
+  // A bad or rotated API key says nothing about the transaction: the same hash works once fixed.
+  if (error instanceof TrustwareApiError && (error.status === 401 || error.status === 403)) {
+    ctx.context.logger.error(`[better-auth-trustware] Trustware rejected the API key (${error.status}) on a receipt`);
+    throw APIError.from("SERVICE_UNAVAILABLE", E.PAYMENT_PROVIDER_UNAVAILABLE);
+  }
+  if (error instanceof TrustwareApiError && !error.transient && !RETRYABLE_CODES.has(error.code ?? "")) {
+    ctx.context.logger.warn(
+      `[better-auth-trustware] Trustware refused a receipt: ${error.status} ${error.code ?? ""} (request ${error.details.requestId ?? "n/a"})`,
+    );
+    throw APIError.from("BAD_REQUEST", E.PAYMENT_RECEIPT_REJECTED);
+  }
+  return mapTrustwareError(ctx, error);
 }
 
 const TERMINAL: TrustwarePayment["status"][] = ["success", "failed", "abandoned"];
@@ -213,7 +236,7 @@ export async function refreshPayment(
   ctx: Ctx,
   billing: Billing,
   payment: TrustwarePayment,
-  opts: { force?: boolean } = {},
+  opts: { force?: boolean; throwOnError?: boolean } = {},
 ): Promise<TrustwarePayment> {
   if (payment.credited || TERMINAL.includes(payment.status) || payment.status === "created") return payment;
   const now = billing.now();
@@ -227,6 +250,7 @@ export async function refreshPayment(
       // Per Trustware's docs a 404 is terminal: the intent doesn't exist.
       return failPayment(ctx, billing, payment, "intent_not_found");
     }
+    if (opts.throwOnError) throw error;
     ctx.context.logger.warn(
       `[better-auth-trustware] Could not poll intent ${payment.intentId}: ${error instanceof Error ? error.message : error}`,
     );
@@ -235,7 +259,8 @@ export async function refreshPayment(
 
   const base = {
     lastPolledAt: now,
-    nextPollAt: status.nextPollAt ?? new Date(now.getTime() + DEFAULT_POLL_INTERVAL_MS),
+    // Trustware's `next_poll_at` is its own error-retry time; its docs say not to schedule from it.
+    nextPollAt: new Date(now.getTime() + DEFAULT_POLL_INTERVAL_MS),
     sourceTxHash: status.sourceTxHash ?? payment.sourceTxHash ?? null,
     destTxHash: status.destTxHash ?? payment.destTxHash ?? null,
     provider: status.provider ?? payment.provider ?? null,
@@ -244,14 +269,53 @@ export async function refreshPayment(
   switch (status.status) {
     case "pending":
     case "submitted":
-      return (await payments.update(ctx, payment.id, { ...base, status: "submitted" })) ?? payment;
+    // `expired` after we committed a hash isn't final: Trustware accepts late commits.
+    case "expired":
+      return moveInFlight(ctx, payment, { ...base, status: "submitted" });
     case "bridging":
-      return (await payments.update(ctx, payment.id, { ...base, status: "bridging" })) ?? payment;
+      return moveInFlight(ctx, payment, { ...base, status: "bridging" });
     case "failed":
-      return failPayment(ctx, billing, { ...payment, ...base }, "trustware_failed");
+      return failPayment(ctx, billing, { ...payment, ...base }, status.refunded ? "refunded" : "trustware_failed");
     case "success":
       return settleSuccess(ctx, billing, { ...payment, ...base }, status);
   }
+}
+
+const OPEN_STATUSES: TrustwarePayment["status"][] = ["created", "submitted", "bridging", "abandoned"];
+
+/**
+ * Progress a payment that is still open. Webhooks and polls run concurrently, so
+ * a slower caller holding an old read must not undo a settled result.
+ */
+async function moveInFlight(ctx: Ctx, payment: TrustwarePayment, update: Partial<TrustwarePayment>) {
+  await payments.move(ctx, payment.id, OPEN_STATUSES, update);
+  return (await payments.get(ctx, payment.id)) ?? payment;
+}
+
+/**
+ * Bring one payment up to date after Trustware tells us its intent changed.
+ * Trustware can commit a transaction itself, so a payment the payer never
+ * reported to us (or one we had set aside) may still turn out to be paid.
+ * Throws if `/status` can't be read, so the caller can ask for a retry.
+ */
+export async function syncIntent(ctx: Ctx, billing: Billing, payment: TrustwarePayment): Promise<TrustwarePayment> {
+  if (payment.credited) {
+    // Covers a crash between crediting the payment and updating its invoice.
+    await applyCredit(ctx, billing, payment.invoiceId);
+    return payment;
+  }
+  if (payment.status === "failed") return payment;
+
+  let current = payment;
+  if (current.status === "created" || current.status === "abandoned") {
+    const status = await billing.api.status(current.intentId);
+    if (status.status === "pending" || status.status === "expired") return current;
+    current = await moveInFlight(ctx, current, {
+      status: "submitted",
+      sourceTxHash: status.sourceTxHash ?? current.sourceTxHash ?? null,
+    });
+  }
+  return refreshPayment(ctx, billing, current, { force: true, throwOnError: true });
 }
 
 async function failPayment(
@@ -260,18 +324,20 @@ async function failPayment(
   payment: TrustwarePayment,
   errorCode: string,
 ): Promise<TrustwarePayment> {
-  const updated =
-    (await payments.update(ctx, payment.id, {
-      status: "failed",
-      errorCode,
-      sourceTxHash: payment.sourceTxHash,
-      destTxHash: payment.destTxHash,
-      lastPolledAt: payment.lastPolledAt,
-      nextPollAt: null,
-    })) ?? { ...payment, status: "failed" as const, errorCode };
+  const won = await payments.move(ctx, payment.id, OPEN_STATUSES, {
+    status: "failed",
+    errorCode,
+    sourceTxHash: payment.sourceTxHash,
+    destTxHash: payment.destTxHash,
+    lastPolledAt: payment.lastPolledAt,
+    nextPollAt: null,
+  });
+  const latest = (await payments.get(ctx, payment.id)) ?? payment;
+  // Only the caller that made the change reports it.
+  if (!won) return latest;
   const invoice = await invoices.get(ctx, payment.invoiceId);
-  if (invoice) await runHook(ctx, "onPaymentFailed", () => billing.options.onPaymentFailed?.({ invoice, payment: updated }, ctx));
-  return updated;
+  if (invoice) await runHook(ctx, "onPaymentFailed", () => billing.options.onPaymentFailed?.({ invoice, payment: latest }, ctx));
+  return latest;
 }
 
 /** True when Trustware's report doesn't match the destination we asked for. */
@@ -302,21 +368,22 @@ async function settleSuccess(
 
   let credited = status.toAmount ?? BigInt(payment.expectedUnits);
 
+  let amountVouched = false;
   const verify = billing.options.verifyPayment;
   if (verify) {
     const verdict = await verify({ invoice, payment, status }, ctx);
     if (verdict === false) return failPayment(ctx, billing, payment, "verification_failed");
     if (typeof verdict === "object") credited = verdict.creditedUnits;
-  } else if (status.landedAmountVerified === false) {
+    amountVouched = typeof verdict === "object";
+  }
+  if (!amountVouched && status.landedAmountVerified === false) {
     // Trustware says success but hasn't confirmed what arrived. Wait rather than guess.
-    return (
-      (await payments.update(ctx, payment.id, {
-        status: "bridging",
-        errorCode: "landing_unverified",
-        lastPolledAt: payment.lastPolledAt,
-        nextPollAt: new Date(billing.now().getTime() + 60_000),
-      })) ?? payment
-    );
+    return moveInFlight(ctx, payment, {
+      status: "bridging",
+      errorCode: "landing_unverified",
+      lastPolledAt: payment.lastPolledAt,
+      nextPollAt: new Date(billing.now().getTime() + 60_000),
+    });
   }
   if (credited <= 0n) return failPayment(ctx, billing, payment, "zero_amount");
 
@@ -336,6 +403,30 @@ async function settleSuccess(
 }
 
 /**
+ * How much of one credited payment the invoice didn't need, counting payments in
+ * the order they were credited. The order comes from timestamps, so two separate
+ * payments credited at nearly the same instant (or across skewed clocks) can go
+ * unreported. It errs that way on purpose: reporting a surplus twice invites a
+ * double refund, while the invoice's `amountPaidUnits` still shows the total.
+ */
+function surplusOf(all: TrustwarePayment[], paymentId: string, required: bigint, toleranceBps: number): bigint {
+  const ordered = all
+    .filter((p) => p.credited)
+    .sort((a, b) => new Date(a.updatedAt).getTime() - new Date(b.updatedAt).getTime() || a.id.localeCompare(b.id));
+  let before = 0n;
+  for (const payment of ordered) {
+    const amount = BigInt(payment.creditedUnits || "0");
+    if (payment.id === paymentId) {
+      if (before >= requiredAfterTolerance(required, toleranceBps)) return amount;
+      const over = before + amount - required;
+      return over > 0n ? over : 0n;
+    }
+    before += amount;
+  }
+  return 0n;
+}
+
+/**
  * Recompute what an invoice has received from its credited payments and, once
  * it's covered, flip it to paid exactly once and fulfil it. Safe to call repeatedly.
  */
@@ -352,14 +443,24 @@ export async function applyCredit(
   const received = all.filter((p) => p.credited).reduce((sum, p) => sum + BigInt(p.creditedUnits || "0"), 0n);
   const required = requiredUnits(billing, invoice);
 
-  if (invoice.status === "paid" || invoice.status === "void") {
-    // Money arrived for an invoice that can't use it. Surface it; refunds are the merchant's call.
-    if (trigger) {
+  // Report each payment's own surplus. This must not depend on which concurrent
+  // caller flips the invoice, or a payment that settled it looks like a duplicate.
+  const reportSurplus = async (target: TrustwareInvoice) => {
+    if (!trigger) return;
+    const amount = BigInt(trigger.creditedUnits || "0");
+    const excess = target.status === "void" ? amount : surplusOf(all, trigger.id, required, billing.toleranceBps);
+    const worthIt = excess === amount || excess * 10_000n > required * BigInt(billing.overpaymentThresholdBps);
+    if (excess > 0n && worthIt) {
       await runHook(ctx, "onOverpayment", () =>
-        billing.options.onOverpayment?.({ invoice, payment: trigger, excessUnits: BigInt(trigger.creditedUnits) }, ctx),
+        billing.options.onOverpayment?.({ invoice: target, payment: trigger, excessUnits: excess }, ctx),
       );
     }
+  };
+
+  if (invoice.status === "paid" || invoice.status === "void") {
+    // Money may have arrived for an invoice that can't use it. Refunds are the merchant's call.
     if (invoice.status === "paid") await invoices.update(ctx, invoiceId, { amountPaidUnits: received.toString() });
+    await reportSurplus(invoice);
     return invoice;
   }
 
@@ -374,15 +475,9 @@ export async function applyCredit(
     amountPaidUnits: received.toString(),
   });
   const paid = (await invoices.get(ctx, invoiceId)) ?? invoice;
+  await reportSurplus(paid);
   if (!won) return paid;
 
-  // Sizing a quote deliberately lands a little over; only report overshoot worth a refund.
-  const excess = received - required;
-  if (trigger && excess > 0n && excess * 10_000n > required * BigInt(billing.overpaymentThresholdBps)) {
-    await runHook(ctx, "onOverpayment", () =>
-      billing.options.onOverpayment?.({ invoice: paid, payment: trigger, excessUnits: excess }, ctx),
-    );
-  }
   try {
     await fulfillInvoice(ctx, billing, invoiceId);
   } catch {

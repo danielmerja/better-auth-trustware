@@ -24,6 +24,8 @@ export const TRUSTWARE_ERROR_CODES = defineErrorCodes({
   PAYMENT_NOT_FOUND: "Payment not found",
   PAYMENT_ALREADY_SUBMITTED: "A transaction hash was already submitted for this payment",
   INVALID_TRANSACTION_HASH: "Invalid transaction hash",
+  PAYMENT_RECEIPT_REJECTED:
+    "This transaction could not be accepted for tracking. Do not send another payment; contact support",
   SOURCE_TOKEN_NOT_SUPPORTED: "The selected token cannot be used to pay on this chain",
   NO_ROUTE_AVAILABLE: "No payment route is available for the selected chain and token",
   AMOUNT_TOO_LOW_FOR_ROUTE:
@@ -32,4 +34,6 @@ export const TRUSTWARE_ERROR_CODES = defineErrorCodes({
   PAYMENT_PROVIDER_UNAVAILABLE: "The payment provider is temporarily unavailable. Try again shortly",
   RECONCILE_UNAUTHORIZED: "Invalid or missing reconcile credentials",
   RECONCILE_NOT_CONFIGURED: "Set reconcile.secret to call the reconcile endpoint over HTTP",
+  WEBHOOK_NOT_CONFIGURED: "Set webhook.secret to receive Trustware webhooks",
+  INVALID_WEBHOOK: "Webhook could not be verified",
 });

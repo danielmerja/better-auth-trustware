@@ -158,6 +158,14 @@ export const payments = {
       update: { ...update, updatedAt: new Date() },
     }),
 
+  /** Compare-and-set on status for a payment that hasn't been credited. True for the caller whose write applied. */
+  move: async (ctx: Ctx, id: string, from: TrustwarePayment["status"][], update: Partial<TrustwarePayment>) =>
+    (await ctx.context.adapter.updateMany({
+      model: MODEL.payment,
+      where: [eq("id", id), eq("credited", false), { field: "status", operator: "in", value: from }],
+      update: { ...update, updatedAt: new Date() },
+    })) === 1,
+
   /** Claim the right to credit a payment. Exactly one caller gets true. */
   claimCredit: async (ctx: Ctx, id: string, update: Partial<TrustwarePayment>) =>
     (await ctx.context.adapter.updateMany({

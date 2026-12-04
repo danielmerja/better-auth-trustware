@@ -31,7 +31,7 @@ export interface TrustwareQuote {
 
 export interface TrustwareRouteRequest extends TrustwareQuoteRequest {
   fromAmountUSD?: string;
-  /** Echoed back in every status response. */
+  /** Stored by Trustware. `/status` does not return it, so match records by `intentId`. */
   metadata?: Record<string, unknown>;
 }
 
@@ -56,6 +56,8 @@ export interface TrustwareTransactionRequest {
 
 export interface TrustwareRouteResult {
   intentId: string;
+  /** Broadcast before this (RFC 3339, Trustware's clock), or build a new route. */
+  expiresAt?: string;
   route: {
     estimate: TrustwareEstimate;
     execution: {
@@ -69,7 +71,7 @@ export interface TrustwareRouteResult {
   };
 }
 
-export type TrustwareIntentStatus = "pending" | "submitted" | "bridging" | "success" | "failed";
+export type TrustwareIntentStatus = "pending" | "submitted" | "bridging" | "success" | "failed" | "expired";
 
 export interface TrustwareStatus {
   intentId: string;
@@ -83,8 +85,10 @@ export interface TrustwareStatus {
   /** Destination amount in base units, when Trustware reports it. */
   toAmount?: bigint;
   landedAmountVerified?: boolean;
+  /** The routing provider reported returning the input to the sender. Only on `failed`. */
+  refunded?: boolean;
   provider?: string;
-  /** When Trustware suggests polling again. Absent while the intent is still `pending`. */
+  /** Trustware's own retry time after an error. Informational: don't schedule from it. */
   nextPollAt?: Date;
   metadata?: Record<string, unknown>;
   raw: unknown;

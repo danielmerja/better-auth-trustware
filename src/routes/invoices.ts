@@ -73,7 +73,7 @@ export const payInvoice = (billing: Billing) =>
     },
     async (ctx) => {
       const invoice = await loadInvoiceFor(ctx, billing, ctx.body.invoiceId, "pay-invoice");
-      const { payment, route } = await preparePayment(ctx, billing, {
+      const { payment, route, expiresAt } = await preparePayment(ctx, billing, {
         invoice,
         fromChain: ctx.body.fromChain,
         fromToken: ctx.body.fromToken,
@@ -87,6 +87,8 @@ export const payInvoice = (billing: Billing) =>
         approvals: route.execution.approvals ?? [],
         estimate: route.estimate,
         provider: route.provider ?? null,
+        /** Broadcast before this; afterwards call `invoice/pay` again for a fresh route. */
+        expiresAt: expiresAt ?? null,
       });
     },
   );
@@ -113,8 +115,8 @@ export const submitPaymentReceipt = (billing: Billing) =>
   );
 
 /**
- * Poll an invoice. Asks Trustware about any in-flight payment (respecting its
- * suggested poll time), credits settled ones, and returns the current state.
+ * Poll an invoice. Asks Trustware about any in-flight payment (at most every few
+ * seconds), credits settled ones, and returns the current state.
  */
 export const getInvoiceStatus = (billing: Billing) =>
   createAuthEndpoint(

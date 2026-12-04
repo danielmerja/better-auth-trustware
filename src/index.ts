@@ -17,6 +17,7 @@ import {
   listSubscriptions,
   restoreSubscriptionEndpoint,
 } from "./routes/subscriptions";
+import { webhook } from "./routes/webhook";
 import { getSchema } from "./schema";
 import type { TrustwareOptions } from "./types";
 import { PACKAGE_VERSION } from "./version";
@@ -52,6 +53,7 @@ export const trustware = <O extends TrustwareOptions>(options: O) => {
     trustwareInvoiceStatus: getInvoiceStatus(billing),
     trustwareReconcile: reconcileServer(billing),
     trustwareReconcileHttp: reconcileHttp(billing),
+    trustwareWebhook: webhook(billing),
   };
   const allEndpoints = { ...coreEndpoints, ...subscriptionEndpoints };
 
@@ -62,12 +64,15 @@ export const trustware = <O extends TrustwareOptions>(options: O) => {
     // for apps that enable subscriptions. When they're disabled the endpoints simply aren't registered.
     endpoints: (options.subscription?.enabled ? allEndpoints : coreEndpoints) as typeof allEndpoints,
     schema: getSchema(options),
-    // Each of these fans out to the Trustware API, so keep them off the hot path of abuse.
+    // Most of these fan out to the Trustware API, so keep them off the hot path of abuse.
     rateLimit: [
       { pathMatcher: (path: string) => path === "/trustware/invoice/pay", window: 60, max: 10 },
       { pathMatcher: (path: string) => path === "/trustware/payment/receipt", window: 60, max: 20 },
       { pathMatcher: (path: string) => path === "/trustware/invoice/status", window: 60, max: 60 },
       { pathMatcher: (path: string) => path === "/trustware/checkout", window: 60, max: 15 },
+      // All deliveries come from Trustware's servers. The count only resets after a quiet window,
+      // so keep the window short to bound how long a busy merchant could be held off.
+      { pathMatcher: (path: string) => path === "/trustware/webhook", window: 10, max: 300 },
     ],
     options,
     $ERROR_CODES: TRUSTWARE_ERROR_CODES,
@@ -78,6 +83,8 @@ export type TrustwarePluginType<O extends TrustwareOptions> = ReturnType<typeof 
 
 export { TRUSTWARE_ERROR_CODES } from "./error-codes";
 export { TrustwareApiError, createTrustwareApi } from "./trustware/api";
+export { TrustwareWebhookError, verifyTrustwareWebhook } from "./trustware/webhook";
+export type * from "./trustware/webhook";
 export { resolveStatus, statusGrantsAccess, summarizeAccess } from "./core/access";
 export { addInterval } from "./core/intervals";
 export { centsToBaseUnits } from "./core/money";
